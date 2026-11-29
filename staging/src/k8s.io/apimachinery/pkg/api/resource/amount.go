@@ -34,9 +34,14 @@ import (
 // See Quantity.ScaledValue for more details.
 type Scale int32
 
-// infScale adapts a Scale value to an inf.Scale value.
-func (s Scale) infScale() inf.Scale {
-	return inf.Scale(-s) // inf.Scale is upside-down
+// infScale adapts a Scale value to an inf.Scale value, returning false in overflow cases.
+func (s Scale) infScale() (inf.Scale, bool) {
+	// inf.Scale is upside-down
+	if s == math.MinInt32 {
+		// saturate instead of wrap in overflow cases
+		return inf.Scale(math.MaxInt32), false
+	}
+	return inf.Scale(-s), true
 }
 
 // canInfScale reports whether infScale is faithful for s. Scale is int32 and
@@ -44,19 +49,6 @@ func (s Scale) infScale() inf.Scale {
 // overflows back to itself and cannot be represented as an inf.Scale.
 func (s Scale) canInfScale() bool {
 	return s != math.MinInt32
-}
-
-// canAlignInfScale reports whether a subtraction between scales s and other can
-// be represented on the inf.Dec fallback: both scales must be representable as
-// an inf.Scale, and their alignment delta must fit in int32 so aligning the two
-// operands there does not overflow. The delta is widened here so the check
-// itself does not overflow. It does not bound the cost of that alignment.
-func (s Scale) canAlignInfScale(other Scale) bool {
-	if !s.canInfScale() || !other.canInfScale() {
-		return false
-	}
-	delta := widenScale(s) - widenScale(other)
-	return delta >= -math.MaxInt32 && delta <= math.MaxInt32
 }
 
 // widenedScale is a Scale widened to int64, so it also holds a negated
@@ -99,6 +91,8 @@ const (
 	Tera  Scale = 12
 	Peta  Scale = 15
 	Exa   Scale = 18
+
+	nanoInfScale = inf.Scale(9)
 )
 
 var (
@@ -181,7 +175,9 @@ func (a int64Amount) AsScaledInt64(scale Scale) (result int64, ok bool) {
 func (a int64Amount) AsDec() *inf.Dec {
 	var base inf.Dec
 	base.SetUnscaled(a.value)
-	base.SetScale(a.scale.infScale())
+	// TODO: handle !canInfScale case
+	infScale, _ := a.scale.infScale()
+	base.SetScale(infScale)
 	return &base
 }
 
@@ -277,6 +273,68 @@ func cmpDec(x, y *inf.Dec) int {
 	return x.Cmp(y)
 }
 
+// maxScaleGap bounds how many orders of magnitude may be between a non-zero
+// coarser-scale operand and a finer-scale operand for Add and Sub without
+// precision loss. If non-zero operands exceed this gap, the finer-scale operand
+// is rounded away from zero to be within `maxScaleGap` of the coarser-scale
+// operand. When either operand is zero, the non-zero operand's value and scale
+// are preserved without rounding.
+//
+// This limit was selected for the following reasons:
+//   - 29 digits is enough for the sum of two Quantities to be exact within
+//     the int64 range (A single int64 value has at most 19 digits).
+//   - Worst case running time is within 10x of normal expected running time.
+const maxScaleGap = 29
+
+// boundScaleGap returns x and y, replacing the finer-scale operand with a copy
+// rounded away from zero when x and y are more than maxScaleGap orders of
+// magnitude apart. Neither x nor y is mutated. Callers must handle zero
+// operands before calling boundScaleGap.
+func boundScaleGap(x, y *inf.Dec) (*inf.Dec, *inf.Dec) {
+	xScale, yScale := widenInfScale(x.Scale()), widenInfScale(y.Scale())
+	if xScale-yScale > maxScaleGap {
+		rounded, _ := infDecAmount{y}.AsScale(Scale(xScale - maxScaleGap))
+		return x, rounded.Dec
+	}
+	if yScale-xScale > maxScaleGap {
+		rounded, _ := infDecAmount{x}.AsScale(Scale(yScale - maxScaleGap))
+		return rounded.Dec, y
+	}
+	return x, y
+}
+
+// addDecBoundedScale adds x to y, but bounds the scale gap between the operands
+// using boundScaleGap.
+func addDecBoundedScale(x, y *inf.Dec) *inf.Dec {
+	// short-circuit if one of the operands is zero
+	if y.Sign() == 0 {
+		return new(inf.Dec).Set(x)
+	}
+	if x.Sign() == 0 {
+		return new(inf.Dec).Set(y)
+	}
+
+	// bound the scale between the operands if needed before adding
+	x, y = boundScaleGap(x, y)
+	return new(inf.Dec).Add(x, y)
+}
+
+// subDecBoundedScale subtracts y from x, but bounds the scale gap between the operands
+// using boundScaleGap.
+func subDecBoundedScale(x, y *inf.Dec) *inf.Dec {
+	// short-circuit if one of the operands is zero
+	if y.Sign() == 0 {
+		return new(inf.Dec).Set(x)
+	}
+	if x.Sign() == 0 {
+		return new(inf.Dec).Neg(y)
+	}
+
+	// bound the scale between the operands if needed before subtracting
+	x, y = boundScaleGap(x, y)
+	return new(inf.Dec).Sub(x, y)
+}
+
 // Add adds two int64Amounts together, matching scales. It will return false and not mutate
 // a if overflow or underflow would result.
 func (a *int64Amount) Add(b int64Amount) bool {
@@ -294,7 +352,15 @@ func (a *int64Amount) Add(b int64Amount) bool {
 		}
 		a.value = c
 	case a.scale > b.scale:
-		c, ok := positiveScaleInt64(a.value, a.scale-b.scale)
+		// Widen first: the delta of two int32 scales can need 33 bits.
+		up, fits := narrowScale(a.widenedScale() - b.widenedScale())
+		if !fits {
+			// a.value is non-zero (handled above), so this check is included for
+			// clarity even though the result of the scale comparison would be
+			// handled in the same way by positiveScaleInt64.
+			return false
+		}
+		c, ok := positiveScaleInt64(a.value, up)
 		if !ok {
 			return false
 		}
@@ -305,7 +371,15 @@ func (a *int64Amount) Add(b int64Amount) bool {
 		a.scale = b.scale
 		a.value = c
 	default:
-		c, ok := positiveScaleInt64(b.value, b.scale-a.scale)
+		// Widen first: the delta of two int32 scales can need 33 bits.
+		up, fits := narrowScale(b.widenedScale() - a.widenedScale())
+		if !fits {
+			// b.value is non-zero (handled above), so this check is included for
+			// clarity even though the result of the scale comparison would be
+			// handled in the same way by positiveScaleInt64.
+			return false
+		}
+		c, ok := positiveScaleInt64(b.value, up)
 		if !ok {
 			return false
 		}
@@ -320,14 +394,15 @@ func (a *int64Amount) Add(b int64Amount) bool {
 
 // Sub removes b from a. It returns false without mutating a when this
 // subtraction cannot be performed safely on the int64 fast path and the caller
-// can represent the operands and their alignment in the decimal fallback.
+// can represent the operands in the decimal fallback.
 func (a *int64Amount) Sub(b int64Amount) bool {
-	if b.value == mostNegative && a.scale.canAlignInfScale(b.scale) {
+	if b.value == mostNegative && a.scale.canInfScale() && b.scale.canInfScale() {
 		// -b.value overflows int64, so leave a unchanged and let the caller fall
-		// back to inf.Dec. That fallback aligns both operands, so it is only
-		// correct when both scales and their alignment delta can be represented
-		// there; anything else stays on the int64 path and keeps its existing
+		// back to inf.Dec when both scales can be represented there; otherwise try
+		// the int64 path so same-scale MinInt32 subtraction keeps its existing
 		// wrapped result.
+		// TODO: Once int64Amount.AsDec handles math.MinInt32, drop the canInfScale
+		// checks and always fall back to inf.Dec for mostNegative.
 		return false
 	}
 	return a.Add(int64Amount{value: -b.value, scale: b.scale})
@@ -371,13 +446,24 @@ func (a *int64Amount) Mul(b int64) bool {
 	return true
 }
 
-// AsScale adjusts this amount to set a minimum scale, rounding up, and returns true iff no precision
-// was lost. (1.1e5).AsScale(5) would return 1.1e5, but (1.1e5).AsScale(6) would return 1e6.
+// AsScale adjusts this amount to set a minimum scale, rounding away from zero,
+// and returns true iff no precision was lost.
+//
+// For example:
+//   - (1.1e5).AsScale(3) returns 1.1e5, true
+//   - (1.1e5).AsScale(4) returns 1.1e5, true
+//   - (1.1e5).AsScale(5) returns 2e5, false
+//   - (1.1e5).AsScale(6) returns 1e6, false
+//   - (-1.1e5).AsScale(5) returns -2e5, false
 func (a int64Amount) AsScale(scale Scale) (int64Amount, bool) {
 	if a.scale >= scale {
 		return a, true
 	}
-	result, exact := negativeScaleInt64(a.value, scale-a.scale)
+	down, _ := narrowScale(widenScale(scale) - a.widenedScale())
+	// We ignore the fits return value from narrowScale. negativeScaleInt64 scales an
+	// int64 mantissa by no more than 19 digits, so if down is larger than 19, the
+	// outcome is the same anyway, and it doesn't matter if it fit or got clamped.
+	result, exact := negativeScaleInt64(a.value, down)
 	return int64Amount{value: result, scale: scale}, exact
 }
 
@@ -417,7 +503,9 @@ func (a int64Amount) AsCanonicalBytes(out []byte) (result []byte, exponent int32
 		}
 		// 'times' is always positive, and the `e > 0` case above handles positive overflow,
 		// so this means we could not round down to SI exponent without negative overflow, so keep e as-is
-		c, _ = narrowScale(e)
+		if c, fits = narrowScale(e); !fits {
+			assertUnreachable("int64Amount.AsCanonicalBytes: exponent does not fit in a Scale")
+		}
 	} else {
 		// If the rounded-down exponent fits,
 		// add the zeros that c no longer covers to the mantissa
@@ -458,11 +546,44 @@ type infDecAmount struct {
 	*inf.Dec
 }
 
-// AsScale adjusts this amount to set a minimum scale, rounding up, and returns true iff no precision
-// was lost. (1.1e5).AsScale(5) would return 1.1e5, but (1.1e5).AsScale(6) would return 1e6.
+// AsScale adjusts this amount to set a minimum scale, rounding away from zero,
+// and returns true iff no precision was lost.
+//
+// For example:
+//   - (1.1e5).AsScale(3) returns 1.1e5, true
+//   - (1.1e5).AsScale(4) returns 1.1e5, true
+//   - (1.1e5).AsScale(5) returns 2e5, false
+//   - (1.1e5).AsScale(6) returns 1e6, false
+//   - (-1.1e5).AsScale(5) returns -2e5, false
 func (a infDecAmount) AsScale(scale Scale) (infDecAmount, bool) {
+	oldWidenedScale := a.widenedScale()
+	newWidenedScale := widenScale(scale)
+	infScale, canInfScale := scale.infScale()
+
+	// Short-circuit if the scale is not being increased.
+	// The scale.canInfScale() is check is included for clarity even
+	// though the case is also caught by the scale comparison.
+	if !canInfScale || oldWidenedScale >= newWidenedScale {
+		return infDecAmount{new(inf.Dec).Set(a.Dec)}, true
+	}
+
+	sign := a.Dec.Sign()
+
+	// Short-circuit if the value is zero, since we can skip the rounding.
+	if sign == 0 {
+		return infDecAmount{inf.NewDec(0, infScale)}, true
+	}
+
+	// Short-circuit if we can cheaply determine that the value is less than one unit of scale.
+	_, hi := decimalExponentBounds(a.Dec.UnscaledBig().BitLen(), oldWidenedScale)
+	if hi <= newWidenedScale {
+		// The value is less than one unit of the desired scale, so to implement
+		// AsScale, we round away from zero 1 or -1.
+		return infDecAmount{inf.NewDec(int64(sign), infScale)}, false
+	}
+
 	tmp := &inf.Dec{}
-	tmp.Round(a.Dec, scale.infScale(), inf.RoundUp)
+	tmp.Round(a.Dec, infScale, inf.RoundUp)
 	return infDecAmount{tmp}, tmp.Cmp(a.Dec) == 0
 }
 
@@ -488,7 +609,10 @@ func (a infDecAmount) AsCanonicalBytes(out []byte) (result []byte, exponent int3
 		if e > 0 {
 			c = math.MaxInt32 - 1 // largest multiple of 3 in int32 is math.MaxInt32-1
 		} else {
-			c, _ = narrowScale(e) // no multiple of 3 below e fits, so keep e
+			// no multiple of 3 below e fits, so keep e
+			if c, fits = narrowScale(e); !fits {
+				assertUnreachable("infDecAmount.AsCanonicalBytes: exponent does not fit in a Scale")
+			}
 		}
 	}
 
