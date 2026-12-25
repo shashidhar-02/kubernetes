@@ -40,7 +40,7 @@ import (
 	"github.com/opencontainers/selinux/go-selinux"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 
 	"k8s.io/client-go/informers"
@@ -1045,6 +1045,9 @@ func NewMainKubelet(ctx context.Context,
 
 			if utilfeature.DefaultFeatureGate.Enabled(features.ReloadKubeletClientCAFile) {
 				// kubelet configuration that reloads Client CA Bundle from the disk when updated
+				// Include ALPN before cloning so the dynamic config retains the protocols
+				// normally added by net/http to the listener config
+				kubeDeps.TLSConfig.NextProtos = []string{"h2", "http/1.1"}
 				klet.clientCAManager = dynamiccertificates.NewDynamicServingCertificateController(kubeDeps.TLSConfig.Clone(), kubeDeps.Auth, nil, nil, nil)
 
 				err := klet.clientCAManager.RunOnce()
@@ -1052,7 +1055,17 @@ func NewMainKubelet(ctx context.Context,
 					return nil, fmt.Errorf("unable to load client CA file %s: %w", kubeDeps.TLSOptions.ClientCAFile, err)
 				}
 
-				kubeDeps.TLSConfig.GetConfigForClient = klet.clientCAManager.GetConfigForClient
+				kubeDeps.TLSConfig.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+					tlsConfig, err := klet.clientCAManager.GetConfigForClient(hello)
+					if err != nil {
+						return nil, err
+					}
+					// net/http may disable HTTP/2 after the controller's base config is set
+					if httpServer, ok := hello.Context().Value(http.ServerContextKey).(*http.Server); ok && httpServer.TLSNextProto["h2"] == nil {
+						tlsConfig.NextProtos = []string{"http/1.1"}
+					}
+					return tlsConfig, nil
+				}
 
 			} else {
 				// kubelet configuration that sets static Client CA Bundle
@@ -2353,7 +2366,7 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 		// Don't kill containers in pod if pod's cgroups already
 		// exists or the pod is running for the first time
 		podKilled := false
-		if !pcm.Exists(pod) && !firstSync {
+		if !pcm.Exists(pod) && !firstSync && !kl.podCgroupDirExists(pcm, pod) {
 			p := kubecontainer.ConvertPodStatusToRunningPod(kl.getRuntime().Type(), podStatus)
 			if err := kl.killPod(ctx, pod, p, nil); err == nil {
 				podKilled = true
@@ -2544,6 +2557,20 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 	}
 
 	return false, postSync, err
+}
+
+// podCgroupDirExists returns true on cgroup v2 unless the cgroup directory of the pod
+// is missing. pcm.Exists is false for a pod cgroup that is present with a controller
+// disabled, for example after systemd removes cpuset from a QoS slice that has no
+// delegated scope. EnsureExists can enable the controllers again, so SyncPod must
+// not kill that pod.
+func (kl *Kubelet) podCgroupDirExists(pcm cm.PodContainerManager, pod *v1.Pod) bool {
+	if kl.containerManager.GetNodeConfig().CgroupVersion != 2 {
+		return false
+	}
+	_, cgroupfsName := pcm.GetPodContainerName(pod)
+	_, err := os.Stat(filepath.Join(kl.containerManager.GetMountedSubsystems().MountPoints["memory"], cgroupfsName))
+	return !os.IsNotExist(err)
 }
 
 // SyncTerminatingPod is expected to terminate all running containers in a pod. Once this method
@@ -3969,7 +3996,7 @@ func (kl *Kubelet) OnPodSandboxReady(ctx context.Context, pod *v1.Pod) error {
 		readySandboxCondition := v1.PodCondition{
 			Type:               v1.PodReadyToStartContainers,
 			Status:             v1.ConditionTrue,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(cachedStatus, pod.Generation, v1.PodReadyToStartContainers),
+			ObservedGeneration: pod.Generation,
 		}
 
 		cachedStatus.Conditions = utilpod.ReplaceOrAppendPodCondition(cachedStatus.Conditions, &readySandboxCondition)

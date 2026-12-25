@@ -27,6 +27,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"go.uber.org/goleak"
 
 	v1 "k8s.io/api/core/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
@@ -1516,6 +1517,84 @@ func TestNewFramework_RankNodes(t *testing.T) {
 				}
 			} else if len(rankNodesPlugins) != 0 {
 				t.Errorf("Expected empty rankNodesPlugins, got: %v", rankNodesPlugins)
+			}
+		})
+	}
+}
+
+type mockSigningRankNodesPlugin struct {
+	mockRankNodesPlugin
+}
+
+func (p *mockSigningRankNodesPlugin) SignPod(_ context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	return []fwk.SignFragment{{Key: "tier", Value: pod.Labels["tier"]}}, nil
+}
+
+func TestSignPod_RankNodesPlugin(t *testing.T) {
+	tests := []struct {
+		name       string
+		signPlugin bool
+		podA       *v1.Pod
+		podB       *v1.Pod
+		wantSignA  bool
+	}{
+		{
+			name:      "RankNodesPlugin without SignPlugin disables signatures",
+			podA:      &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1"}},
+			wantSignA: false,
+		},
+		{
+			name:       "RankNodesPlugin SignPod fragments distinguish pods",
+			signPlugin: true,
+			podA:       &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Labels: map[string]string{"tier": "a"}}},
+			podB:       &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p2", Labels: map[string]string{"tier": "b"}}},
+			wantSignA:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:       true,
+				features.OpportunisticBatching: true,
+			})
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			const pluginName = names.DefaultPreemption
+			reg := Registry{
+				pluginName: func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+					base := mockRankNodesPlugin{name: pluginName}
+					if !tc.signPlugin {
+						return &base, nil
+					}
+					return &mockSigningRankNodesPlugin{mockRankNodesPlugin: base}, nil
+				},
+			}
+			profile := config.KubeSchedulerProfile{
+				Plugins: &config.Plugins{
+					PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: pluginName}}},
+					Reserve:            config.PluginSet{Enabled: []config.Plugin{{Name: pluginName}}},
+				},
+			}
+			f, err := newFrameworkWithQueueSortAndBind(ctx, reg, profile)
+			if err != nil {
+				t.Fatalf("Failed to create framework: %v", err)
+			}
+
+			sigA := f.SignPod(ctx, tc.podA)
+			if (sigA != nil) != tc.wantSignA {
+				t.Fatalf("SignPod(podA) = %v, want non-nil = %v", sigA, tc.wantSignA)
+			}
+			if tc.podB != nil {
+				sigB := f.SignPod(ctx, tc.podB)
+				if sigB == nil {
+					t.Fatalf("SignPod(podB) = nil, want non-nil")
+				}
+				if cmp.Equal(sigA, sigB) {
+					t.Errorf("SignPod(podA) and SignPod(podB) produced identical signatures: %s", sigA)
+				}
 			}
 		})
 	}
@@ -3834,10 +3913,9 @@ func TestFilterPlugins(t *testing.T) {
 
 func TestPostFilterPlugins(t *testing.T) {
 	tests := []struct {
-		name        string
-		skipPlugins bool
-		plugins     []*TestPlugin
-		wantStatus  *fwk.Status
+		name       string
+		plugins    []*TestPlugin
+		wantStatus *fwk.Status
 	}{
 		{
 			name: "a single plugin makes a Pod schedulable",
@@ -3848,21 +3926,6 @@ func TestPostFilterPlugins(t *testing.T) {
 				},
 			},
 			wantStatus: fwk.NewStatus(fwk.Success, injectReason),
-		},
-		{
-			name:        "skips all post filters if state has SkipPostFilterPlugins",
-			skipPlugins: true,
-			plugins: []*TestPlugin{
-				{
-					name: "TestPlugin1",
-					inj:  injectedResult{PostFilterStatus: int(fwk.Unschedulable)},
-				},
-				{
-					name: "TestPlugin2",
-					inj:  injectedResult{PostFilterStatus: int(fwk.Success)},
-				},
-			},
-			wantStatus: fwk.NewStatus(fwk.Unschedulable, "All PostFilter plugins are skipped"),
 		},
 		{
 			name: "plugin1 failed to make a Pod schedulable, followed by plugin2 which makes the Pod schedulable",
@@ -3967,7 +4030,6 @@ func TestPostFilterPlugins(t *testing.T) {
 				_ = f.Close()
 			}()
 			state := framework.NewCycleState()
-			state.SetSkipAllPostFilterPlugins(tt.skipPlugins)
 			_, gotStatus := f.RunPostFilterPlugins(ctx, state, pod, nil)
 
 			if diff := cmp.Diff(tt.wantStatus, gotStatus, statusCmpOpts...); diff != "" {
@@ -6012,10 +6074,11 @@ func TestRunPlacementScorePlugins(t *testing.T) {
 	placements := []*fwk.Placement{{}, {}, {}}
 
 	tests := []struct {
-		name           string
-		plugins        []testPlacementScorePlugin
-		wantScore      []fwk.PlacementPluginScores
-		wantStatusCode fwk.Code
+		name            string
+		plugins         []testPlacementScorePlugin
+		canceledContext bool
+		wantScore       []fwk.PlacementPluginScores
+		wantStatusCode  fwk.Code
 	}{
 		{
 			name: "all success",
@@ -6212,6 +6275,28 @@ func TestRunPlacementScorePlugins(t *testing.T) {
 			},
 			wantStatusCode: fwk.Error,
 		},
+		{
+			name:            "canceled context, no plugins",
+			plugins:         []testPlacementScorePlugin{},
+			canceledContext: true,
+			wantStatusCode:  fwk.Error,
+		},
+		{
+			name: "canceled context",
+			plugins: []testPlacementScorePlugin{
+				{
+					name:   "plugin1",
+					weight: 1,
+					results: map[*fwk.Placement]placementScoreResult{
+						placements[0]: {score: 0, status: nil},
+						placements[1]: {score: 50, status: nil},
+						placements[2]: {score: 100, status: nil},
+					},
+				},
+			},
+			canceledContext: true,
+			wantStatusCode:  fwk.Error,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -6237,6 +6322,11 @@ func TestRunPlacementScorePlugins(t *testing.T) {
 			for i := range placements {
 				assumedPlacements[i] = &fwk.PodGroupAssignments{Placement: placements[i]}
 				placementStates[i] = framework.NewCycleState()
+			}
+			if tt.canceledContext {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
 			}
 
 			result, status := fw.RunPlacementScorePlugins(ctx, framework.NewCycleState(), nil, assumedPlacements, placementStates)
@@ -6492,4 +6582,157 @@ func pluginNames[T fwk.Plugin](plugins []T) []string {
 		names = append(names, pl.Name())
 	}
 	return names
+}
+
+func TestNewFrameworkWithMetricsRecorderNoLeak(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	customRecorder := &metrics.MetricAsyncRecorder{}
+	f, err := NewFramework(ctx, Registry{}, nil, WithMetricsRecorder(customRecorder))
+	if err != nil {
+		t.Fatalf("NewFramework failed: %v", err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("framework Close failed: %v", err)
+		}
+	}()
+
+	if got := f.(*frameworkImpl).metricsRecorder; got != customRecorder {
+		t.Fatalf("metricsRecorder = %p, want custom recorder %p", got, customRecorder)
+	}
+
+	// Verify before canceling ctx that no default MetricAsyncRecorder goroutine was spawned.
+	goleak.VerifyNone(t, ignore)
+}
+
+func TestNewFrameworkDefaultMetricsRecorder(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+
+	f, err := NewFramework(ctx, Registry{}, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("NewFramework failed: %v", err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("framework Close failed: %v", err)
+		}
+	}()
+
+	if f.(*frameworkImpl).metricsRecorder == nil {
+		cancel()
+		t.Fatal("expected default metricsRecorder to be initialized, got nil")
+	}
+
+	cancel()
+	WaitForShutdown(f)
+	goleak.VerifyNone(t, ignore)
+}
+
+// closableTestPlugin is a minimal QueueSort plugin implementing io.Closer so
+// tests can observe whether NewFramework closes already-initialized plugins on
+// initialization failure.
+type closableTestPlugin struct {
+	name   string
+	closed bool
+}
+
+func (p *closableTestPlugin) Name() string { return p.name }
+
+func (p *closableTestPlugin) Less(fwk.QueuedEntityInfo, fwk.QueuedEntityInfo) bool { return false }
+
+func (p *closableTestPlugin) Close() error {
+	p.closed = true
+	return nil
+}
+
+// TestNewFrameworkClosesPluginsOnFactoryError registers two plugins where the
+// first factory call succeeds with a closable plugin and the second fails, then
+// verifies NewFramework closes the already-initialized plugin before returning.
+func TestNewFrameworkClosesPluginsOnFactoryError(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Map iteration order over Registry is randomized; succeed on the first
+	// factory call and fail on the second so one closable plugin is always
+	// initialized before the error occurs.
+	errFactory := errors.New("factory boom")
+	var created []*closableTestPlugin
+	factory := func(name string) PluginFactory {
+		return func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+			if len(created) == 0 {
+				pl := &closableTestPlugin{name: name}
+				created = append(created, pl)
+				return pl, nil
+			}
+			return nil, errFactory
+		}
+	}
+	r := Registry{
+		"PluginA": factory("PluginA"),
+		"PluginB": factory("PluginB"),
+	}
+	profile := &config.KubeSchedulerProfile{
+		SchedulerName: "test-profile",
+		Plugins: &config.Plugins{
+			QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "PluginA"}}},
+			Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "PluginB"}}},
+		},
+	}
+
+	f, err := NewFramework(ctx, r, profile)
+	if !errors.Is(err, errFactory) {
+		t.Fatalf("NewFramework() error = %v, want %v", err, errFactory)
+	}
+	if f != nil {
+		t.Errorf("NewFramework() returned non-nil framework on error")
+	}
+	if len(created) != 1 || !created[0].closed {
+		t.Errorf("expected initialized plugin to be closed on later factory failure (created=%d)", len(created))
+	}
+}
+
+// TestNewFrameworkClosesPluginsOnValidationError initializes a closable
+// QueueSort plugin in a profile that omits any Bind plugin. After all plugin
+// factories succeed, NewFramework rejects the profile because every profile
+// requires at least one Bind plugin, and must close the initialized plugin.
+func TestNewFrameworkClosesPluginsOnValidationError(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	closable := &closableTestPlugin{name: "ClosableQueueSort"}
+	r := Registry{
+		"ClosableQueueSort": func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+			return closable, nil
+		},
+	}
+	// Profile intentionally omits Bind plugins so all plugin factories succeed
+	// and NewFramework fails during post-factory extension-point validation.
+	profile := &config.KubeSchedulerProfile{
+		SchedulerName: "test-profile",
+		Plugins: &config.Plugins{
+			QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "ClosableQueueSort"}}},
+		},
+	}
+
+	f, err := NewFramework(ctx, r, profile)
+	if err == nil {
+		t.Fatalf("NewFramework() succeeded, want missing bind plugin error")
+	}
+	if f != nil {
+		t.Errorf("NewFramework() returned non-nil framework on error")
+	}
+	if !closable.closed {
+		t.Errorf("expected initialized plugin to be closed on validation failure")
+	}
 }

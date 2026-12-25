@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -105,6 +106,16 @@ func (b *BindingInfo) StorageResource() *StorageResource {
 type DynamicProvision struct {
 	PVC          *v1.PersistentVolumeClaim
 	NodeCapacity *storagev1.CSIStorageCapacity
+}
+
+// AvailableCapacity returns the free capacity reported by the CSIStorageCapacity
+// that Filter matched. ok is false when Filter did not check the capacity, or when
+// the matched object sets only MaximumVolumeSize, which is not the free capacity.
+func (p *DynamicProvision) AvailableCapacity() (capacity int64, ok bool) {
+	if p.NodeCapacity == nil || p.NodeCapacity.Capacity == nil {
+		return 0, false
+	}
+	return p.NodeCapacity.Capacity.Value(), true
 }
 
 // PodVolumes holds pod's volumes information used in volume scheduling.
@@ -228,6 +239,7 @@ type volumeBinder struct {
 }
 
 var _ SchedulerVolumeBinder = &volumeBinder{}
+var _ io.Closer = &volumeBinder{}
 
 // CapacityCheck contains additional parameters for NewVolumeBinder that
 // are only needed when checking volume sizes against available storage
@@ -256,7 +268,7 @@ func NewVolumeBinder(
 	pvcCache, err1 := NewPVCAssumeCache(logger, pvcInformer.Informer())
 	pvCache, err2 := NewPVAssumeCache(logger, pvInformer.Informer())
 	if err := errors.Join(err1, err2); err != nil {
-		return nil, err
+		return nil, errors.Join(err, pvcCache.Close(), pvCache.Close())
 	}
 	b := &volumeBinder{
 		kubeClient:                  kubeClient,
@@ -275,6 +287,11 @@ func NewVolumeBinder(
 	b.csiStorageCapacityLister = capacityCheck.CSIStorageCapacityInformer.Lister()
 
 	return b, nil
+}
+
+// Close unregisters the PV and PVC informer event handlers owned by this binder.
+func (b *volumeBinder) Close() error {
+	return errors.Join(b.pvcCache.Close(), b.pvCache.Close())
 }
 
 // FindPodVolumes finds the matching PVs for PVCs and nodes to provision PVs

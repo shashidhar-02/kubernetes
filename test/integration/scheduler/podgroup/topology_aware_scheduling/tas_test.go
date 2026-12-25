@@ -24,12 +24,14 @@ import (
 	schedulingapi "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/ktesting"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	schedulerutils "k8s.io/kubernetes/test/integration/scheduler"
 	stepsframework "k8s.io/kubernetes/test/integration/scheduler/podgroup/stepsframework"
+	testutils "k8s.io/kubernetes/test/integration/util"
 )
 
 func makeGangPodGroup(podGroupName, topologyKey string, minCount int32) *schedulingapi.PodGroup {
@@ -963,12 +965,10 @@ func TestTopologyAwareSchedulingWithGangPolicy(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		for _, cpgEnabled := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s (CPG: %v)", tt.name, cpgEnabled), func(t *testing.T) {
-				runTestScenario(t, tt, cpgEnabled)
-			})
-		}
+	for _, cpgEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("CPG enabled: %v", cpgEnabled), func(t *testing.T) {
+			runTestScenarios(t, tests, cpgEnabled)
+		})
 	}
 }
 
@@ -1627,12 +1627,10 @@ func TestTopologyAwareSchedulingWithBasicPolicy(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		for _, cpgEnabled := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s (CPG: %v)", tt.name, cpgEnabled), func(t *testing.T) {
-				runTestScenario(t, tt, cpgEnabled)
-			})
-		}
+	for _, cpgEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("CPG enabled: %v", cpgEnabled), func(t *testing.T) {
+			runTestScenarios(t, tests, cpgEnabled)
+		})
 	}
 }
 
@@ -1773,23 +1771,58 @@ func TestTopologyAwareSchedulingNominatedNode(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			runTestScenario(t, tt, false)
-		})
-	}
+	runTestScenarios(t, tests, false)
 }
 
-func runTestScenario(t *testing.T, tt scenario, cpgEnabled bool) {
+// runTestScenarios runs every scenario as a subtest against a single apiserver.
+func runTestScenarios(t *testing.T, tests []scenario, cpgEnabled bool, opts ...scheduler.Option) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.CompositePodGroup:               cpgEnabled,
 		features.GenericWorkload:                 true,
 		features.TopologyAwareWorkloadScheduling: true,
 	})
+	// The apiserver serves the PodGroup APIs depending on these gates, so share one per combination.
+	sharedAPICtx := testutils.InitTestAPIServer(t, "tas", nil)
 
-	testCtx := schedulerutils.InitTestSchedulerWithNS(t, "tas",
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runTestScenario(t, sharedAPICtx, tt, opts...)
+		})
+	}
+}
+
+// startTestScheduler creates a new namespace on the shared apiserver and starts a scheduler for one test case.
+// When the test case ends, the scheduler is stopped and the resources that the test case created are deleted.
+func startTestScheduler(t *testing.T, sharedAPICtx ktesting.TContext, nsPrefix string, opts ...scheduler.Option) *schedulerutils.TestContext {
+	// Attribute scheduler logs to the test case rather than the test that owns the apiserver.
+	tCtx := ktesting.Init(t)
+	nsCtx := schedulerutils.WithNewNamespace(t, sharedAPICtx, nsPrefix).WithLogger(tCtx.Logger())
+	opts = append([]scheduler.Option{
 		scheduler.WithPodMaxBackoffSeconds(0),
-		scheduler.WithPodInitialBackoffSeconds(0))
+		scheduler.WithPodInitialBackoffSeconds(0),
+	}, opts...)
+	testCtx := schedulerutils.InitTestSchedulerWithOptions(t, nsCtx, 0, opts...)
+	schedulerutils.SyncSchedulerInformerFactory(testCtx)
+	done := make(chan struct{})
+	go func() {
+		testCtx.Scheduler.Run(testCtx.SchedulerCtx)
+		close(done)
+	}()
+
+	tCtx.CleanupCtx(func(cleanupCtx ktesting.TContext) {
+		testCtx.SchedulerCloseFn()
+		<-done
+		testCtx.InformerFactory.Shutdown()
+		if testCtx.DynInformerFactory != nil {
+			testCtx.DynInformerFactory.Shutdown()
+		}
+		schedulerutils.CleanupPodGroupTestResources(cleanupCtx, testCtx.Client(), t, testCtx.Namespace())
+	})
+	return testCtx
+}
+
+func runTestScenario(t *testing.T, sharedAPICtx ktesting.TContext, tt scenario, opts ...scheduler.Option) {
+	testCtx := startTestScheduler(t, sharedAPICtx, "tas", opts...)
 	ns := testCtx.Namespace()
 
 	workload := st.MakeWorkload().Name("workload").Namespace(ns).
@@ -1807,10 +1840,7 @@ func runTestScenario(t *testing.T, tt scenario, cpgEnabled bool) {
 }
 
 func TestTopologyAwareSchedulingWithPlacementLimit(t *testing.T) {
-	tests := []struct {
-		name  string
-		steps []stepsframework.Step
-	}{
+	tests := []scenario{
 		{
 			name: "basic podgroup co-locates on a single rack despite a restrictive placement limit",
 			steps: []stepsframework.Step{
@@ -1899,31 +1929,5 @@ func TestTopologyAwareSchedulingWithPlacementLimit(t *testing.T) {
 
 	// A low percentage forces the scheduler to score only a subset of the generated placements.
 	percentageLimit := int32(1)
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.GenericWorkload:                 true,
-				features.TopologyAwareWorkloadScheduling: true,
-			})
-
-			testCtx := schedulerutils.InitTestSchedulerWithNS(t, "tas-placement-limit",
-				scheduler.WithPodMaxBackoffSeconds(0),
-				scheduler.WithPodInitialBackoffSeconds(0),
-				scheduler.WithPercentageOfPlacementsToScore(new(percentageLimit)))
-			ns := testCtx.Namespace()
-
-			workload := st.MakeWorkload().Name("workload").Namespace(ns).
-				PodGroupTemplate(st.MakePodGroupTemplate().Name("t1").MinCount(1).Obj()).
-				Obj()
-			workloadStep := []stepsframework.Step{
-				{
-					Name:            "Creating workload",
-					CreateWorkloads: []*schedulingapi.Workload{workload},
-				},
-			}
-			if err := stepsframework.RunSteps(testCtx, t, ns, append(workloadStep, tt.steps...)); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
+	runTestScenarios(t, tests, false, scheduler.WithPercentageOfPlacementsToScore(new(percentageLimit)))
 }

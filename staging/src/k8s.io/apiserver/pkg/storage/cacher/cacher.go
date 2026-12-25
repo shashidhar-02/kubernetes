@@ -857,7 +857,7 @@ func (c *Cacher) watch(ctx context.Context, key string, requestedWatchRV uint64,
 	// - having it large enough to ensure that watchers that need to process
 	//   a bunch of changes have enough buffer to avoid from blocking other
 	//   watchers on our watcher having a processing hiccup
-	chanSize := c.watchCache.suggestedWatchChannelSize(c.indexedTrigger != nil, selector.indexValue != nil)
+	chanSize := c.watchCache.suggestedWatchChannelSize(len(selector.scope.name) > 0 || selector.indexValue != nil)
 
 	// client-go is going to fall back to a standard LIST on any error
 	// returned for watch-list requests
@@ -991,6 +991,9 @@ func (c *Cacher) initWatcherIntervalLocked(watcher *cacheWatcher) (*watchCacheIn
 }
 
 func (c *Cacher) watchSelector(ctx context.Context, pred storage.SelectionPredicate) watchSelector {
+	if pred.Field == nil {
+		pred.Field = fields.Everything()
+	}
 	// determine the namespace and name scope of the watch, first from the request, secondarily from the field selector
 	scope := namespacedName{}
 	if requestNamespace, ok := request.NamespaceFrom(ctx); ok && len(requestNamespace) > 0 {

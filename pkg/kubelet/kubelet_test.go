@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1856,6 +1858,86 @@ func TestNetworkErrorsWithoutHostNetwork(t *testing.T) {
 	require.NoError(t, err, "expected pod with podNetwork=Isolated to succeed when network in error")
 	if isTerminal {
 		t.Fatalf("pod should not be terminal: %#v", pod)
+	}
+}
+
+// cgroupV2ContainerManager is a container manager of a cgroup v2 node with
+// cgroupRoot as the cgroup mount point.
+type cgroupV2ContainerManager struct {
+	cm.ContainerManager
+	cgroupRoot string
+}
+
+func (m *cgroupV2ContainerManager) GetNodeConfig() cm.NodeConfig {
+	return cm.NodeConfig{CgroupVersion: 2}
+}
+
+func (m *cgroupV2ContainerManager) GetMountedSubsystems() *cm.CgroupSubsystems {
+	return &cm.CgroupSubsystems{MountPoints: map[string]string{"memory": m.cgroupRoot}}
+}
+
+func (m *cgroupV2ContainerManager) NewPodContainerManager() cm.PodContainerManager {
+	return &invalidPodCgroupManager{cm.NewFakePodContainerManager()}
+}
+
+// invalidPodCgroupManager has pod cgroups that do not pass the Exists check.
+type invalidPodCgroupManager struct {
+	*cm.FakePodContainerManager
+}
+
+func (m *invalidPodCgroupManager) Exists(*v1.Pod) bool {
+	return false
+}
+
+func (m *invalidPodCgroupManager) GetPodContainerName(pod *v1.Pod) (cm.CgroupName, string) {
+	return nil, "pod" + string(pod.UID)
+}
+
+func TestSyncPodKillsRunningPodWithoutPodCgroup(t *testing.T) {
+	tests := []struct {
+		name          string
+		podCgroupDir  bool
+		wantKilledPod []string
+	}{
+		{
+			name:         "pod cgroup is present with a controller disabled",
+			podCgroupDir: true,
+		},
+		{
+			name:          "pod has no cgroup",
+			wantKilledPod: []string{"12345678"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kubelet := testKubelet.kubelet
+
+			pod := podWithUIDNameNsSpec("12345678", "foo", "new", v1.PodSpec{
+				Containers: []v1.Container{{Name: "bar"}},
+			})
+			podStatus := &kubecontainer.PodStatus{
+				ID:                pod.UID,
+				Name:              pod.Name,
+				Namespace:         pod.Namespace,
+				ContainerStatuses: []*kubecontainer.Status{{Name: "bar", State: kubecontainer.ContainerStateRunning}},
+			}
+			cgroupRoot := t.TempDir()
+			if tt.podCgroupDir {
+				require.NoError(t, os.Mkdir(filepath.Join(cgroupRoot, "pod12345678"), 0o755))
+			}
+			kubelet.containerManager = &cgroupV2ContainerManager{
+				ContainerManager: kubelet.containerManager,
+				cgroupRoot:       cgroupRoot,
+			}
+			kubelet.podManager.SetPods([]*v1.Pod{pod})
+
+			_, _, err := kubelet.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, nil, podStatus, 0)
+			require.NoError(t, err)
+			testKubelet.fakeRuntime.AssertKilledPods(tt.wantKilledPod)
+		})
 	}
 }
 
@@ -4680,6 +4762,38 @@ func TestNewMainKubeletWithCertAndCAReloadingEnabled(t *testing.T) {
 	require.NotNil(t, kubeDep.TLSConfig.GetCertificate, "GetCertificate should not be nil")
 	require.NotNil(t, kubeDep.TLSConfig.GetConfigForClient, "GetConfigForClient should be nil")
 	require.Nil(t, kubeDep.TLSConfig.ClientCAs, "ClientCAs should be nil")
+
+	rootCAs := x509.NewCertPool()
+	require.True(t, rootCAs.AppendCertsFromPEM(ca))
+	for _, tc := range []struct {
+		name           string
+		godebug        string
+		wantProtoMajor int
+	}{
+		{name: "HTTP2", wantProtoMajor: 2},
+		{name: "HTTP2 disabled", godebug: "http2server=0", wantProtoMajor: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GODEBUG", tc.godebug)
+			tlsServer := httptest.NewUnstartedServer(http.NotFoundHandler())
+			tlsServer.TLS = kubeDep.TLSConfig.Clone()
+			tlsServer.EnableHTTP2 = true
+			tlsServer.StartTLS()
+			defer tlsServer.Close()
+
+			client := tlsServer.Client()
+			client.Timeout = 10 * time.Second
+			transport := client.Transport.(*http.Transport)
+			transport.TLSClientConfig.RootCAs = rootCAs
+			transport.TLSClientConfig.ServerName = "localhost"
+			response, err := client.Get(tlsServer.URL)
+			require.NoError(t, err)
+			defer func() {
+				assert.NoError(t, response.Body.Close())
+			}()
+			assert.Equal(t, tc.wantProtoMajor, response.ProtoMajor)
+		})
+	}
 }
 
 func TestSyncPodSpans(t *testing.T) {

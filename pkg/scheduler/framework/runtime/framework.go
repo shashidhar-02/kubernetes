@@ -373,11 +373,10 @@ func WithMaxBatchAge(maxBatchAge time.Duration) Option {
 }
 
 // defaultFrameworkOptions are applied when no option corresponding to those fields exist.
-func defaultFrameworkOptions(stopCh <-chan struct{}) frameworkOptions {
+func defaultFrameworkOptions() frameworkOptions {
 	return frameworkOptions{
-		metricsRecorder: metrics.NewMetricsAsyncRecorder(1000, time.Second, stopCh),
-		parallelizer:    parallelize.NewParallelizer(parallelize.DefaultParallelism),
-		maxBatchAge:     DefaultMaxBatchAge,
+		parallelizer: parallelize.NewParallelizer(parallelize.DefaultParallelism),
+		maxBatchAge:  DefaultMaxBatchAge,
 	}
 }
 
@@ -386,13 +385,16 @@ var _ framework.NominatedNodeNameGetter = &frameworkImpl{}
 
 // NewFramework initializes plugins given the configuration and the registry.
 //
-// It creates background goroutines (for example, via defaultFrameworkOptions -> metrics.NewMetricsAsyncRecorder)
-// which continue running until the context gets canceled. WaitForShutdown can be used to block
-// until they have terminated.
-func NewFramework(ctx context.Context, r Registry, profile *config.KubeSchedulerProfile, opts ...Option) (framework.Framework, error) {
-	options := defaultFrameworkOptions(ctx.Done())
+// It may create background goroutines (for example, a default metrics.NewMetricsAsyncRecorder
+// when WithMetricsRecorder is not provided) which continue running until the context gets
+// canceled. WaitForShutdown can be used to block until they have terminated.
+func NewFramework(ctx context.Context, r Registry, profile *config.KubeSchedulerProfile, opts ...Option) (_ framework.Framework, err error) {
+	options := defaultFrameworkOptions()
 	for _, opt := range opts {
 		opt(&options)
+	}
+	if options.metricsRecorder == nil {
+		options.metricsRecorder = metrics.NewMetricsAsyncRecorder(1000, time.Second, ctx.Done())
 	}
 
 	logger := klog.FromContext(ctx)
@@ -422,6 +424,12 @@ func NewFramework(ctx context.Context, r Registry, profile *config.KubeScheduler
 		logger:                         logger,
 		enableInPlacePodVerticalScalingSchedulerPreemption: utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption),
 	}
+	// Close any plugins already initialized before an error so their resources do not leak.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, f.Close())
+		}
+	}()
 
 	if options.preemptionManagerFactory != nil {
 		f.preemptionManager = options.preemptionManagerFactory(f)
@@ -542,10 +550,6 @@ func NewFramework(ctx context.Context, r Registry, profile *config.KubeScheduler
 		}
 	}
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.OpportunisticBatching) {
-		f.computeBatchablePlugins()
-	}
-
 	// Put default preemption as the only RankNodesPlugin and check that all PostFilter
 	// plugins are also enabled at PodGroupPostFilter, as PodGroups only run the latter.
 	if utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload) {
@@ -576,6 +580,10 @@ func NewFramework(ctx context.Context, r Registry, profile *config.KubeScheduler
 				logger.Error(nil, msg, "plugin", pl.Name(), "profile", f.profileName)
 			}
 		}
+	}
+
+	if utilfeature.DefaultFeatureGate.Enabled(features.OpportunisticBatching) {
+		f.computeBatchablePlugins()
 	}
 
 	if options.captureProfile != nil {
@@ -967,7 +975,7 @@ func (f *frameworkImpl) QueueSortFunc() fwk.LessFunc {
 	return f.queueSortPlugins[0].Less
 }
 
-// If any of our preFilter, filter, preScore or score plugins haven't
+// If any of our preFilter, filter, preScore, score or rankNodes plugins haven't
 // implemented a signature, then disable the cache.
 func (f *frameworkImpl) computeBatchablePlugins() {
 	f.enableSignatures = true
@@ -991,6 +999,9 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 		candidatePlugins = append(candidatePlugins, pl)
 	}
 	for _, pl := range f.scorePlugins {
+		candidatePlugins = append(candidatePlugins, pl)
+	}
+	for _, pl := range f.rankNodesPlugins {
 		candidatePlugins = append(candidatePlugins, pl)
 	}
 
@@ -1339,10 +1350,6 @@ func (f *frameworkImpl) RunPostFilterPlugins(ctx context.Context, state fwk.Cycl
 	defer func() {
 		metrics.FrameworkExtensionPointDuration.WithLabelValues(metrics.PostFilter, status.Code().String(), f.profileName).Observe(metrics.SinceInSeconds(startTime))
 	}()
-
-	if state.ShouldSkipAllPostFilterPlugins() {
-		return nil, fwk.NewStatus(fwk.Unschedulable, "All PostFilter plugins are skipped")
-	}
 
 	logger := klog.FromContext(ctx)
 	verboseLogs := logger.V(4).Enabled()
@@ -1921,6 +1928,11 @@ func (f *frameworkImpl) RunPlacementScorePlugins(ctx context.Context, state fwk.
 	if err := errCh.Receive(); err != nil {
 		return nil, fwk.AsStatus(fmt.Errorf("applying score defaultWeights on PlacementScore plugins: %w", err))
 	}
+	// Parallelizer stops handing out work once ctx is done without reporting it,
+	// which leaves entries of allPlacementPluginScores unset.
+	if err := ctx.Err(); err != nil {
+		return nil, fwk.AsStatus(fmt.Errorf("running PlacementScore plugins: %w", err))
+	}
 
 	return allPlacementPluginScores, nil
 }
@@ -1959,6 +1971,15 @@ func (f *frameworkImpl) IsBatchingDisabled() bool {
 
 func (f *frameworkImpl) SetBatchingDisabled(disabled bool) {
 	f.batch.SetDisabled(disabled)
+}
+
+func (f *frameworkImpl) FlushBatch() {
+	f.batch.flush()
+}
+
+// InvalidateNodeRanks implements framework.NodeRankInvalidator.
+func (f *frameworkImpl) InvalidateNodeRanks() {
+	f.batch.InvalidateNodeRanks()
 }
 
 // RunPreBindPlugins runs the set of configured prebind plugins. It returns a

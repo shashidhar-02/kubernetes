@@ -43,6 +43,7 @@ import (
 	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/scale"
 	"k8s.io/client-go/tools/events"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	configv1 "k8s.io/kube-scheduler/config/v1"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -149,12 +150,27 @@ func InitTestSchedulerWithOptions(
 	return testCtx
 }
 
-// createPausePod creates a pause pod, optionally wrapping it in a basic PodGroup when scheduleAsPodGroup is true.
-func createPausePod(ctx context.Context, cs clientset.Interface, p *v1.Pod, scheduleAsPodGroup bool) (*v1.Pod, error) {
+// InitTestAPIServerWithPodGroupAPI starts a test API server shared by subtests that schedule
+// pods individually or as pod groups. Serving the PodGroup API requires GenericWorkload at
+// startup, after which the gate is restored, so that only the pod group subtests enable it.
+func InitTestAPIServerWithPodGroupAPI(t ktesting.TB, nsPrefix string) ktesting.TContext {
+	genericWorkloadEnabled := utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+	testContext := testutils.InitTestAPIServer(t, nsPrefix, nil)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, genericWorkloadEnabled)
+	return testContext
+}
+
+// CreatePausePod creates a pause pod, optionally wrapping it in a basic PodGroup when scheduleAsPodGroup is true.
+func CreatePausePod(testCtx *TestContext, p *v1.Pod, scheduleAsPodGroup bool) (*v1.Pod, error) {
 	if scheduleAsPodGroup {
 		pg := st.MakePodGroup().Namespace(p.Namespace).BasicPolicy().Obj()
 		pg.GenerateName = p.Name + "-"
-		createdPG, err := cs.SchedulingV1beta1().PodGroups(p.Namespace).Create(ctx, pg, metav1.CreateOptions{})
+		// The scheduler fails a pod group whose pods don't share its priority.
+		pg.Spec.Priority = p.Spec.Priority
+		pg.Spec.PriorityClassName = p.Spec.PriorityClassName
+
+		createdPG, err := testCtx.Client().SchedulingV1beta1().PodGroups(p.Namespace).Create(testCtx, pg, metav1.CreateOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("failed to create PodGroup for pod %s/%s: %w", p.Namespace, p.Name, err)
 		}
@@ -163,27 +179,7 @@ func createPausePod(ctx context.Context, cs clientset.Interface, p *v1.Pod, sche
 			PodGroupName: &createdPG.Name,
 		}
 	}
-	return testutils.CreatePausePod(cs, p)
-}
-
-// createPausePodWithResource creates a pause pod with the given resource requests, optionally wrapping it in a basic PodGroup.
-func createPausePodWithResource(ctx context.Context, cs clientset.Interface, podName, nsName string, res *v1.ResourceList, scheduleAsPodGroup bool) (*v1.Pod, error) {
-	var conf testutils.PausePodConfig
-	if res == nil {
-		conf = testutils.PausePodConfig{
-			Name:      podName,
-			Namespace: nsName,
-		}
-	} else {
-		conf = testutils.PausePodConfig{
-			Name:      podName,
-			Namespace: nsName,
-			Resources: &v1.ResourceRequirements{
-				Requests: *res,
-			},
-		}
-	}
-	return createPausePod(ctx, cs, testutils.InitPausePod(&conf), scheduleAsPodGroup)
+	return testutils.CreatePausePod(testCtx.Client(), p)
 }
 
 // The returned shutdown func will delete created resources and scheduler, resources should be those
@@ -323,7 +319,7 @@ func CleanupPodGroups(ctx context.Context, cs clientset.Interface, t utiltesting
 		}
 	}
 	for _, pg := range podGroups {
-		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
 			_, err := cs.SchedulingV1beta1().PodGroups(pg.Namespace).Get(ctx, pg.Name, metav1.GetOptions{})
 			return apierrors.IsNotFound(err), nil
 		}); err != nil {
@@ -344,12 +340,74 @@ func CleanupCompositePodGroups(ctx context.Context, cs clientset.Interface, t ut
 		}
 	}
 	for _, cpg := range compositePodGroups {
-		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
 			_, err := cs.SchedulingV1beta1().CompositePodGroups(cpg.Namespace).Get(ctx, cpg.Name, metav1.GetOptions{})
 			return apierrors.IsNotFound(err), nil
 		}); err != nil {
 			t.Errorf("error while waiting for compositepodgroup %v/%v to get deleted: %v", cpg.Namespace, cpg.Name, err)
 		}
+	}
+}
+
+// CleanupPodGroupTestResources deletes the pods, pod groups, composite pod groups and workloads in the
+// given namespace and all nodes, and waits for them to be gone.
+func CleanupPodGroupTestResources(ctx context.Context, cs clientset.Interface, t utiltesting.TB, ns string) {
+	t.Helper()
+
+	if err := cs.CoreV1().Pods(ns).DeleteCollection(ctx, *metav1.NewDeleteOptions(0), metav1.ListOptions{}); err != nil {
+		t.Errorf("error while deleting pods in namespace %s: %v", ns, err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true, PodsCleanedUp(cs, ns)); err != nil {
+		t.Errorf("error while waiting for pods in namespace %s to get deleted: %v", ns, err)
+	}
+
+	pgs, err := cs.SchedulingV1beta1().PodGroups(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Errorf("error while listing podgroups in namespace %s: %v", ns, err)
+	} else {
+		podGroups := make([]*schedulingv1beta1.PodGroup, 0, len(pgs.Items))
+		for i := range pgs.Items {
+			podGroups = append(podGroups, &pgs.Items[i])
+		}
+		CleanupPodGroups(ctx, cs, t, podGroups)
+	}
+
+	// The CompositePodGroup API is only served when its feature gate is enabled.
+	if utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) {
+		cpgs, err := cs.SchedulingV1beta1().CompositePodGroups(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Errorf("error while listing compositepodgroups in namespace %s: %v", ns, err)
+		} else {
+			compositePodGroups := make([]*schedulingv1beta1.CompositePodGroup, 0, len(cpgs.Items))
+			for i := range cpgs.Items {
+				compositePodGroups = append(compositePodGroups, &cpgs.Items[i])
+			}
+			CleanupCompositePodGroups(ctx, cs, t, compositePodGroups)
+		}
+	}
+
+	if err := cs.SchedulingV1beta1().Workloads(ns).DeleteCollection(ctx, *metav1.NewDeleteOptions(0), metav1.ListOptions{}); err != nil {
+		t.Errorf("error while deleting workloads in namespace %s: %v", ns, err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		workloads, err := cs.SchedulingV1beta1().Workloads(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return false, err
+		}
+		return len(workloads.Items) == 0, nil
+	}); err != nil {
+		t.Errorf("error while waiting for workloads in namespace %s to get deleted: %v", ns, err)
+	}
+
+	testutils.CleanupNodes(cs, t)
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return false, err
+		}
+		return len(nodes.Items) == 0, nil
+	}); err != nil {
+		t.Errorf("error while waiting for nodes to get deleted: %v", err)
 	}
 }
 
@@ -579,25 +637,18 @@ func WaitForNodesInCache(ctx context.Context, sched *scheduler.Scheduler, nodeCo
 
 // CreatePausePodWithResource creates a pod with "Pause" image and the given
 // resources and returns its pointer and error status. The resource list can be
-// nil.
-func CreatePausePodWithResource(cs clientset.Interface, podName string,
-	nsName string, res *v1.ResourceList) (*v1.Pod, error) {
-	var conf testutils.PausePodConfig
-	if res == nil {
-		conf = testutils.PausePodConfig{
-			Name:      podName,
-			Namespace: nsName,
-		}
-	} else {
-		conf = testutils.PausePodConfig{
-			Name:      podName,
-			Namespace: nsName,
-			Resources: &v1.ResourceRequirements{
-				Requests: *res,
-			},
+// nil. If scheduleAsPodGroup is true, the pod is wrapped in a basic PodGroup.
+func CreatePausePodWithResource(testCtx *TestContext, podName string, res *v1.ResourceList, scheduleAsPodGroup bool) (*v1.Pod, error) {
+	conf := testutils.PausePodConfig{
+		Name:      podName,
+		Namespace: testCtx.Namespace(),
+	}
+	if res != nil {
+		conf.Resources = &v1.ResourceRequirements{
+			Requests: *res,
 		}
 	}
-	return testutils.CreatePausePod(cs, testutils.InitPausePod(&conf))
+	return CreatePausePod(testCtx, testutils.InitPausePod(&conf), scheduleAsPodGroup)
 }
 
 // CreatePVC creates a PersistentVolumeClaim with the given config and returns

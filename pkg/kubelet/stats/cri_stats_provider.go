@@ -222,6 +222,10 @@ func (p *criStatsProvider) listPodStatsPartiallyFromCRI(ctx context.Context, upd
 		} else {
 			p.addCadvisorContainerStats(logger, cs, &caStats)
 			p.addProcessStats(ps, &caStats)
+			// A pod with no infra container has its network stats on one container.
+			if n := cadvisorInfoToNetworkStats(&caStats); ps.Network == nil && n != nil && len(n.Interfaces) > 0 {
+				ps.Network = n
+			}
 		}
 
 		ps.Containers = append(ps.Containers, *cs)
@@ -1232,6 +1236,9 @@ func extractIDFromCgroupPath(cgroupPath string) string {
 }
 
 func criInterfaceToSummary(criIface *runtimeapi.NetworkInterfaceUsage) statsapi.InterfaceStats {
+	if criIface == nil {
+		return statsapi.InterfaceStats{}
+	}
 	return statsapi.InterfaceStats{
 		Name:     criIface.Name,
 		RxBytes:  valueOfUInt64Value(criIface.RxBytes),
